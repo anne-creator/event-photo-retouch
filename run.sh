@@ -11,7 +11,8 @@ if [[ $# -gt 0 ]]; then shift; fi
 case "$command_name" in
   light) exec "$python_bin" "$root/scripts/lighting_field.py" "$@" ;;
   beauty) exec "$python_bin" "$root/scripts/beauty_finish.py" "$@" ;;
+  measure) exec "$python_bin" "$root/scripts/measure_tone.py" "$@" ;;
   doctor) exec "$python_bin" "$root/scripts/download_models.py" --check "$@" ;;
   models) exec "$python_bin" "$root/scripts/download_models.py" "$@" ;;
-  *) printf '%s\n' 'Usage: run.sh {light|beauty|doctor|models} [arguments]' ;;
+  *) printf '%s\n' 'Usage: run.sh {light|beauty|measure|doctor|models} [arguments]' ;;
 esac

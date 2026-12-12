@@ -10,8 +10,9 @@ import numpy as np
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from lighting_field import DEFAULTS, apply_field, artifact_correction, decode, encode, make_field, read_srgb, render
+from lighting_field import DEFAULTS, apply_field, artifact_correction, config_valid, decode, encode, make_field, read_srgb, render
 from beauty_finish import face_mask
+from measure_tone import compare, match_target, measure
 from onnx_backend import Face
 
 
@@ -42,6 +43,96 @@ class LightingTests(unittest.TestCase):
         a=np.full((160,240,3),.95,np.float32);f=np.full((160,240,3),-.8,np.float32)
         out=apply_field(a,f,dict(self.config,emitter_regions=[[0,0,.45,1]]))
         self.assertGreater(float(out[:,20:80].mean()),float(out[:,160:220].mean())+.2)
+
+    def test_brightness_scale_caps_reference_gain_and_prevents_darkening(self):
+        source = np.full((30, 40, 3), .2, np.float32)
+        config = dict(self.config, soft_headroom=False,
+                      brightness_scale={'min_ev': 0, 'max_ev': .4})
+        darker = apply_field(source, np.full((12, 16, 3), -1, np.float32), config)
+        brighter = apply_field(source, np.full((12, 16, 3), 1, np.float32), config)
+        np.testing.assert_allclose(darker, source, rtol=1e-6)
+        np.testing.assert_allclose(brighter, source * 2**.4, rtol=1e-6)
+
+    def test_regional_brightness_lift_feathers_and_protects_bright_pixels(self):
+        source = np.full((30, 40, 3), .2, np.float32)
+        source[:, 18:21] = .88
+        scale = {'min_ev': -.1, 'max_ev': .6, 'regions': [
+            {'xyxy': [.2, .1, .8, .9], 'lift_ev': .5, 'feather': .12}
+        ]}
+        result = apply_field(source, np.zeros((12, 16, 3), np.float32),
+                             dict(self.config, soft_headroom=False, brightness_scale=scale))
+        np.testing.assert_allclose(result[15, 5], source[15, 5], rtol=1e-6)
+        self.assertGreater(result[15, 11, 0], source[15, 11, 0])
+        self.assertLess(result[15, 9, 0], result[15, 13, 0])
+        np.testing.assert_allclose(result[15, 19], source[15, 19], rtol=1e-6)
+
+    def test_percentage_lift_matches_linear_gain_and_ev_setting(self):
+        source = np.full((30, 40, 3), .2, np.float32)
+        field = np.zeros((12, 16, 3), np.float32)
+        percent = {'min_ev': 0, 'max_ev': .5, 'lift_percent': 8}
+        ev = {'min_ev': 0, 'max_ev': .5, 'lift_ev': np.log2(1.08).item()}
+        configs = [dict(self.config, soft_headroom=False, brightness_scale=scale)
+                   for scale in (percent, ev)]
+        for config in configs:
+            config_valid(config)
+            np.testing.assert_allclose(apply_field(source, field, config), source * 1.08,
+                                       rtol=1e-6)
+
+    def test_regional_percent_is_bounded_and_conflicting_units_are_rejected(self):
+        source = np.full((30, 40, 3), .2, np.float32)
+        field = np.zeros((12, 16, 3), np.float32)
+        region = {'xyxy': [.2, .1, .8, .9], 'lift_percent': 8}
+        scale = {'min_ev': 0, 'max_ev': .5, 'regions': [region]}
+        config = dict(self.config, soft_headroom=False, brightness_scale=scale)
+        config_valid(config)
+        result = apply_field(source, field, config)
+        np.testing.assert_allclose(result[15, 20], source[15, 20] * 1.08, rtol=1e-6)
+        np.testing.assert_allclose(result[15, 5], source[15, 5], rtol=1e-6)
+        region['lift_ev'] = .1
+        with self.assertRaisesRegex(ValueError, 'either'):
+            config_valid(config)
+        region.pop('lift_ev')
+        region['lift_percent'] = 100
+        with self.assertRaisesRegex(ValueError, 'max_ev'):
+            config_valid(config)
+
+    def test_invalid_brightness_range_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, 'min_ev'):
+            config_valid(dict(self.config, brightness_scale={'min_ev': .5, 'max_ev': .1}))
+
+    def test_tone_measurement_uses_oriented_patches_and_linear_delta(self):
+        before = self.root / 'measurement-before.png'
+        after = self.root / 'measurement-after.png'
+        for path, level in [(before, 64), (after, 72)]:
+            Image.new('RGB', (12, 8), (level, level, level)).save(path)
+        regions = {'sample': [.25, .25, .75, .75]}
+        a, b = measure(before, regions), measure(after, regions)
+        self.assertEqual(a['regions']['sample']['box_px'], [3, 2, 9, 6])
+        self.assertEqual(a['regions']['sample']['display_luma_p10_p50_p90'], [64., 64., 64.])
+        self.assertEqual(a['regions']['sample']['median_green_bias'], 0.)
+        self.assertEqual(compare(a, b)['sample']['median_display_luma_change'], 8.)
+        self.assertGreater(compare(a, b)['sample']['linear_luma_change_pct'], 12.5)
+
+    def test_tone_measurement_rejects_mismatched_geometry_and_invalid_bounds(self):
+        before = measure(self.source, {'all': [0, 0, 1, 1]})
+        with self.assertRaisesRegex(ValueError, 'same oriented size'):
+            compare(before, dict(before, oriented_size=[1, 1]))
+        with self.assertRaisesRegex(ValueError, 'positive area'):
+            measure(self.source, {'empty': [.5, .5, .5, .5]})
+
+    def test_target_match_supports_different_sizes_and_region_locations(self):
+        candidate = self.root / 'candidate.png'
+        target = self.root / 'target.png'
+        Image.new('RGB', (12, 8), (106, 105, 100)).save(candidate)
+        Image.new('RGB', (20, 16), (111, 110, 107)).save(target)
+        current = measure(candidate, {'wall': [0, 0, .5, .5]})
+        reference = measure(target, {'wall': [.5, .5, 1, 1]})
+        wall = match_target(current, reference)['wall']
+        self.assertLess(wall['median_display_luma_gap'], -5)
+        self.assertEqual(wall['median_red_minus_blue_gap'], 2)
+        self.assertEqual(wall['median_green_bias_gap'], 1)
+        with self.assertRaisesRegex(ValueError, 'same named regions'):
+            match_target(current, measure(target, {'table': [0, 0, 1, 1]}))
 
     def test_resume_checks_outputs_and_rejects_modified_exports(self):
         a=render(self.source,self.source,self.root/'cached',self.config)

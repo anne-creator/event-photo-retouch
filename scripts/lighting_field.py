@@ -4,19 +4,22 @@ import argparse
 import hashlib
 import io
 import json
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image, ImageCms, ImageOps
 
-VERSION = '0.2.0'
+VERSION = '0.2.4'
+LUMA_WEIGHTS = np.array([.2126, .7152, .0722], np.float32)
 DEFAULTS = dict(strength=1.0, grid_long_side=960, base_sigma=10, gain_sigma=6,
                 ratio_min=0.05, ratio_max=4.0, white_start=0.84, white_end=0.97,
                 white_blur_relative=5/3840, white_protection=0.35,
                 soft_headroom=True, regions=[],emitter_regions=[],identity_regions=[],
                 medium_weight=.35,medium_sigma=4,auto_identity=True,
-                artifact_mask=None,artifact_strength=.7,artifact_radius=9)
+                artifact_mask=None,artifact_strength=.7,artifact_radius=9,
+                brightness_scale=None)
 
 
 def digest(path):
@@ -67,7 +70,51 @@ def smooth(x):
     return x*x*(3-2*x)
 
 
+def brightness_lift_ev(settings, default=None):
+    if 'lift_percent' in settings:
+        if 'lift_ev' in settings:
+            raise ValueError('Use either lift_percent or lift_ev for each brightness_scale setting')
+        percent = settings['lift_percent']
+        if type(percent) not in (int, float) or not 0 <= percent <= 1500:
+            raise ValueError('brightness_scale lift_percent must be between 0 and 1500')
+        return math.log2(1 + percent / 100)
+    return settings.get('lift_ev', default)
+
+
+def validate_brightness_scale(scale):
+    if not isinstance(scale, dict) or set(scale) - {'min_ev', 'max_ev', 'lift_ev', 'lift_percent', 'regions'}:
+        raise ValueError('Invalid brightness_scale fields')
+
+    lower, upper = scale.get('min_ev'), scale.get('max_ev')
+    if not all(type(value) in (int, float) and math.isfinite(value) for value in (lower, upper)):
+        raise ValueError('brightness_scale requires finite min_ev and max_ev')
+    if not -4 <= lower <= 0 <= upper <= 4:
+        raise ValueError('brightness_scale requires -4 <= min_ev <= 0 <= max_ev <= 4')
+
+    regions = scale.get('regions', [])
+    if not isinstance(regions, list):
+        raise ValueError('brightness_scale regions must be a list')
+    lifts = [brightness_lift_ev(scale, default=0)]
+    for region in regions:
+        if not isinstance(region, dict) or set(region) - {'xyxy', 'lift_ev', 'lift_percent', 'feather'}:
+            raise ValueError('Invalid brightness_scale region fields')
+        rect = region.get('xyxy')
+        if (not isinstance(rect, (list, tuple)) or len(rect) != 4 or
+                not all(type(value) in (int, float) and math.isfinite(value) for value in rect) or
+                not (0 <= rect[0] < rect[2] <= 1 and 0 <= rect[1] < rect[3] <= 1)):
+            raise ValueError('brightness_scale regions require a normalized xyxy rectangle')
+        feather = region.get('feather', .04)
+        if type(feather) not in (int, float) or not 0 < feather <= 1:
+            raise ValueError('brightness_scale region feather must be in (0, 1]')
+        lifts.append(brightness_lift_ev(region))
+    if not all(type(value) in (int, float) and math.isfinite(value) and 0 <= value <= upper
+               for value in lifts):
+        raise ValueError('brightness_scale lift must be between zero and max_ev')
+
+
 def config_valid(config):
+    if config['brightness_scale'] is not None:
+        validate_brightness_scale(config['brightness_scale'])
     if not 0 <= config['strength'] <= 1 or not 0 <= config['white_protection'] <= 1:
         raise ValueError('strength and white_protection must be between 0 and 1')
     if not 0 < config['ratio_min'] <= 1 <= config['ratio_max']:
@@ -134,6 +181,22 @@ def artifact_correction(source,mask_path,strength,radius):
     return source*np.exp(np.clip(repaired-log_base,-1.6,1.0)*alpha[...,None])
 
 
+def apply_brightness_scale(target, source_luma, scale):
+    height, width = source_luma.shape
+    lift = np.full((height, width), brightness_lift_ev(scale, default=0), np.float32)
+    for region in scale.get('regions', []):
+        mask = rectangle_mask(lift.shape, region['xyxy'], region.get('feather', .04))
+        lift += mask * (brightness_lift_ev(region) - lift)
+
+    # Leave bright pixels and light sources close to their source exposure.
+    lift *= 1 - smooth((source_luma - .42) / .43)
+    target_luma = target @ LUMA_WEIGHTS
+    gain_ev = np.log2(np.maximum(target_luma, 1e-8) / np.maximum(source_luma, 1e-8))
+    bounded_ev = np.clip(gain_ev + lift, scale['min_ev'], scale['max_ev'])
+    target *= np.exp2(bounded_ev - gain_ev)[..., None]
+    return target
+
+
 def apply_field(source, small_field, config):
     h, w = source.shape[:2]
     gh, gw = small_field.shape[:2]
@@ -149,7 +212,7 @@ def apply_field(source, small_field, config):
         strength = strength*(1-mask) + r['strength']*mask
     field = cv2.resize(small_field, (w,h), interpolation=cv2.INTER_CUBIC)
     strength = cv2.resize(strength, (w,h), interpolation=cv2.INTER_LINEAR)
-    luminance = source @ np.array([.2126,.7152,.0722],np.float32)
+    luminance = source @ LUMA_WEIGHTS
     white = smooth((luminance-config['white_start'])/(config['white_end']-config['white_start']))
     sigma = max(0.5, config['white_blur_relative']*max(w,h))
     white = cv2.GaussianBlur(white,(0,0),sigma)
@@ -160,6 +223,8 @@ def apply_field(source, small_field, config):
     target = source*np.exp(applied)
     if config['artifact_mask']:
         target=artifact_correction(target,config['artifact_mask'],config['artifact_strength'],config['artifact_radius'])
+    if config['brightness_scale'] is not None:
+        target = apply_brightness_scale(target, luminance, config['brightness_scale'])
     if config['soft_headroom']:
         headroom = np.maximum(1-source, 1e-6)
         lifted = source+headroom*(-np.expm1(-np.maximum(target-source,0)/headroom))
